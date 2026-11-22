@@ -4,6 +4,7 @@
 #include <Geode/Geode.hpp>
 #include <Geode/utils/base64.hpp>
 #include <algorithm>
+#include <cctype>
 #include <charconv>
 #include <cmath>
 #include <map>
@@ -596,9 +597,23 @@ namespace {
         if (auto err = applyCameraInput(lel, input); !err.empty()) return ApiResult::error(400, err);
         auto view = cameraToJson(lel);
 
-        bool jpg = input.contains("format") && input["format"].asString().unwrapOr("png") == "jpg";
+        // Small and JPG by default: a full-resolution PNG is millions of base64 characters, which AI clients
+        // tend to cut off (and then reject as invalid).
+        bool jpg = !input.contains("format") || input["format"].asString().unwrapOr("jpg") != "png";
         auto size = CCDirector::get()->getWinSize();
-        auto rt = CCRenderTexture::create(static_cast<int>(size.width), static_cast<int>(size.height));
+        int outW = 960;
+        if (input.contains("width")) {
+            outW = static_cast<int>(std::lround(num(input, "width", 960)));
+            if (outW < 320 || outW > 2560) return ApiResult::error(400, "width must be from 320 to 2560 pixels");
+        }
+        int outH = std::max(1, static_cast<int>(std::lround(outW * size.height / size.width)));
+        float scf = CCDirector::get()->getContentScaleFactor();
+        if (scf <= 0) scf = 1.f;
+        // The texture size is in points; the engine multiplies it by the content scale factor.
+        auto rt = CCRenderTexture::create(
+            std::max(1, static_cast<int>(std::lround(outW / scf))),
+            std::max(1, static_cast<int>(std::lround(outH / scf)))
+        );
         if (!rt) return ApiResult::error(500, "Could not create a render texture");
         rt->begin();
         scene->visit();
@@ -609,17 +624,106 @@ namespace {
 
         auto img = rt->newCCImage(true);
         if (!img) return ApiResult::error(500, "Could not read the rendered image");
+        int imgW = img->getWidth(), imgH = img->getHeight();
         auto path = Mod::get()->getSaveDir() / (jpg ? "screenshot.jpg" : "screenshot.png");
         bool saved = img->saveToFile(path.string().c_str(), true);
         img->release();
         if (!saved) return ApiResult::error(500, "Could not save the screenshot");
 
         auto bytes = file::readBinary(path);
-        if (!bytes) return ApiResult::error(500, "Could not read the screenshot back");
+        if (!bytes || bytes.unwrap().empty()) return ApiResult::error(500, "The screenshot file is empty");
+        auto data = bytes.unwrap();
         return ApiResult::ok(matjson::makeObject({
             {"mime", jpg ? "image/jpeg" : "image/png"},
+            {"width", imgW},
+            {"height", imgH},
+            {"bytes", data.size()},
             {"view", view},
-            {"image_base64", utils::base64::encode(bytes.unwrap())},
+            {"image_base64", utils::base64::encode(data)},
+        }));
+    }
+
+    // --- levels ---
+    GJGameLevel* findLocalLevel(matjson::Value const& input, std::string& err) {
+        auto manager = LocalLevelManager::get();
+        if (!manager || !manager->m_localLevels) {
+            err = "The level list isn't available";
+            return nullptr;
+        }
+        std::vector<GJGameLevel*> levels;
+        for (auto level : CCArrayExt<GJGameLevel*>(manager->m_localLevels)) levels.push_back(level);
+
+        if (input.contains("index")) {
+            auto i = static_cast<int>(num(input, "index", -1));
+            if (i < 0 || i >= static_cast<int>(levels.size())) {
+                err = "index must be from 0 to " + std::to_string(static_cast<int>(levels.size()) - 1) + " (see gd_list_levels)";
+                return nullptr;
+            }
+            return levels[i];
+        }
+        auto name = input.contains("name") ? input["name"].asString().unwrapOr("") : std::string();
+        if (name.empty()) {
+            err = "Send {\"name\": \"My Level\"} (or {\"index\": 0}). See gd_list_levels.";
+            return nullptr;
+        }
+        auto lower = [](std::string v) {
+            std::transform(v.begin(), v.end(), v.begin(), [](unsigned char ch) { return std::tolower(ch); });
+            return v;
+        };
+        std::vector<GJGameLevel*> exact, loose;
+        for (auto level : levels) {
+            std::string n = level->m_levelName;
+            if (n == name) exact.push_back(level);
+            else if (lower(n) == lower(name)) loose.push_back(level);
+        }
+        auto& matches = exact.empty() ? loose : exact;
+        if (matches.empty()) {
+            err = "No local level named \"" + name + "\". See gd_list_levels.";
+            return nullptr;
+        }
+        if (matches.size() > 1) {
+            err = "Several levels are named \"" + name + "\"; use \"index\" from gd_list_levels.";
+            return nullptr;
+        }
+        return matches[0];
+    }
+
+    ApiResult listLevels(matjson::Value const&) {
+        auto manager = LocalLevelManager::get();
+        if (!manager || !manager->m_localLevels) return ApiResult::error(500, "The level list isn't available");
+        auto lel = editor();
+        auto levels = matjson::Value::array();
+        int i = 0;
+        for (auto level : CCArrayExt<GJGameLevel*>(manager->m_localLevels)) {
+            levels.push(matjson::makeObject({
+                {"index", i++},
+                {"name", std::string(level->m_levelName)},
+                {"open_in_editor", lel && lel->m_level == level},
+            }));
+        }
+        return ApiResult::ok(matjson::makeObject({{"levels", levels}}));
+    }
+
+    // Saves the level that is open, then opens another one in the editor.
+    ApiResult openLevel(matjson::Value const& input) {
+        std::string err;
+        auto level = findLocalLevel(input, err);
+        if (!level) return ApiResult::error(400, err);
+
+        auto lel = editor();
+        if (lel) {
+            if (auto check = checkEditable(lel); check.status != 200) return check;
+            if (lel->m_level == level) {
+                return ApiResult::ok(matjson::makeObject({{"opened", std::string(level->m_levelName)}, {"already_open", true}}));
+            }
+            // Same thing the editor's "Save" button does, so nothing is lost by switching.
+            EditorPauseLayer::create(lel)->saveLevel();
+        }
+        std::string name = level->m_levelName;
+        CCDirector::get()->replaceScene(CCTransitionFade::create(0.5f, LevelEditorLayer::scene(level, false)));
+        return ApiResult::ok(matjson::makeObject({
+            {"opened", name},
+            {"note", "The editor is loading. Call gd_status until in_editor is true and level_name matches before editing."},
         }));
     }
 
@@ -948,7 +1052,9 @@ std::vector<ApiRoute> const& apiRoutes() {
         {"GET", "/map", "ASCII map of an area, one char per block. Query: x_min, x_max, y_min, y_max", getMap},
         {"GET", "/selection", "Currently selected objects. Query: raw=1", getSelection},
         {"GET", "/level-string", "Full level string of the open level", getLevelString},
-        {"GET", "/screenshot", "Picture of the editor: {mime, view, image_base64}. Query: x, y, zoom (look there first; the view is put back unless restore=0), format=png|jpg", screenshot},
+        {"GET", "/screenshot", "Picture of the editor: {mime, width, height, view, image_base64}. Query: x, y, zoom (look there first; the view is put back unless restore=0), width (320-2560, default 960), format=jpg|png (default jpg)", screenshot},
+        {"GET", "/levels", "Your local (created) levels: [{index, name, open_in_editor}]", listLevels},
+        {"POST", "/levels/open", "Save the level in the editor, then open another local level: {\"name\": \"My Level\"} or {\"index\": 0}. The editor needs a moment to load: poll /status.", openLevel},
         {"POST", "/camera", "Move the editor view: {\"x\"?, \"y\"?, \"zoom\"? 0.1-4} - the level point at the screen center. Send {} to just read the current view. Returns the real view and the visible area.", camera},
         {"GET", "/colors", "The color palette: every color channel in the level (id, name, r/g/b, hex, opacity, blending, player color, copy settings)", getColors},
         {"POST", "/colors", "Create/change color channels: {\"channels\": [{\"id\": 1000, \"hex\"? \"#rrggbb\" or \"r\",\"g\",\"b\", \"opacity\"?, \"blending\"?, \"player_color\"? (1/2/-1), \"copy_id\"?, \"copy_hsv\"?, \"copy_opacity\"?, \"raw\"?}]}. Only the fields you send change. Returns new values + previous raw entries. Not in the editor's undo history.", setColors},
