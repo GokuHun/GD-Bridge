@@ -599,23 +599,10 @@ namespace {
         if (auto err = applyCameraInput(lel, input); !err.empty()) return ApiResult::error(400, err);
         auto view = cameraToJson(lel);
 
-        // Small and JPG by default: a full-resolution PNG is millions of base64 characters, which AI clients
-        // tend to cut off (and then reject as invalid).
-        bool jpg = !input.contains("format") || input["format"].asString().unwrapOr("jpg") != "png";
+        // Capture the whole window at full size (a smaller texture only catches a corner of the scene).
+        // The adapter shrinks the picture afterwards.
         auto size = CCDirector::get()->getWinSize();
-        int outW = 960;
-        if (input.contains("width")) {
-            outW = static_cast<int>(std::lround(num(input, "width", 960)));
-            if (outW < 320 || outW > 2560) return ApiResult::error(400, "width must be from 320 to 2560 pixels");
-        }
-        int outH = std::max(1, static_cast<int>(std::lround(outW * size.height / size.width)));
-        float scf = CCDirector::get()->getContentScaleFactor();
-        if (scf <= 0) scf = 1.f;
-        // The texture size is in points; the engine multiplies it by the content scale factor.
-        auto rt = CCRenderTexture::create(
-            std::max(1, static_cast<int>(std::lround(outW / scf))),
-            std::max(1, static_cast<int>(std::lround(outH / scf)))
-        );
+        auto rt = CCRenderTexture::create(static_cast<int>(size.width), static_cast<int>(size.height));
         if (!rt) return ApiResult::error(500, "Could not create a render texture");
         rt->begin();
         scene->visit();
@@ -627,7 +614,7 @@ namespace {
         auto img = rt->newCCImage(true);
         if (!img) return ApiResult::error(500, "Could not read the rendered image");
         int imgW = img->getWidth(), imgH = img->getHeight();
-        auto path = Mod::get()->getSaveDir() / (jpg ? "screenshot.jpg" : "screenshot.png");
+        auto path = Mod::get()->getSaveDir() / "screenshot.png";
         bool saved = img->saveToFile(path.string().c_str(), true);
         img->release();
         if (!saved) return ApiResult::error(500, "Could not save the screenshot");
@@ -636,7 +623,7 @@ namespace {
         if (!bytes || bytes.unwrap().empty()) return ApiResult::error(500, "The screenshot file is empty");
         auto data = bytes.unwrap();
         return ApiResult::ok(matjson::makeObject({
-            {"mime", jpg ? "image/jpeg" : "image/png"},
+            {"mime", "image/png"},
             {"width", imgW},
             {"height", imgH},
             {"bytes", data.size()},
@@ -1054,7 +1041,7 @@ std::vector<ApiRoute> const& apiRoutes() {
         {"GET", "/map", "ASCII map of an area, one char per block. Query: x_min, x_max, y_min, y_max", getMap},
         {"GET", "/selection", "Currently selected objects. Query: raw=1", getSelection},
         {"GET", "/level-string", "Full level string of the open level", getLevelString},
-        {"GET", "/screenshot", "Picture of the editor: {mime, width, height, view, image_base64}. Query: x, y, zoom (look there first; the view is put back unless restore=0), width (320-2560, default 960), format=jpg|png (default jpg)", screenshot},
+        {"GET", "/screenshot", "Picture of the whole editor window at full size (PNG): {mime, width, height, view, image_base64}. Query: x, y, zoom (look there first; the view is put back unless restore=0)", screenshot},
         {"GET", "/levels", "Your local (created) levels: [{index, name, open_in_editor}]", listLevels},
         {"POST", "/levels/open", "Save the level in the editor, then open another local level: {\"name\": \"My Level\"} or {\"index\": 0}. The editor needs a moment to load: poll /status.", openLevel},
         {"POST", "/camera", "Move the editor view: {\"x\"?, \"y\"?, \"zoom\"? 0.1-4} - the level point at the screen center. Send {} to just read the current view. Returns the real view and the visible area.", camera},
