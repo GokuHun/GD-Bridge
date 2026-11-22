@@ -372,9 +372,11 @@ namespace {
 
     ApiResult status(matjson::Value const&) {
         auto lel = editor();
-        if (!lel) return ApiResult::ok(matjson::makeObject({{"in_editor", false}}));
+        auto version = Mod::get()->getVersion().toVString();
+        if (!lel) return ApiResult::ok(matjson::makeObject({{"in_editor", false}, {"mod_version", version}}));
         return ApiResult::ok(matjson::makeObject({
             {"in_editor", true},
+            {"mod_version", version},
             {"level_name", std::string(lel->m_level->m_levelName)},
             {"object_count", lel->m_objects->count()},
             {"playtesting", lel->m_playbackMode != PlaybackMode::Not},
