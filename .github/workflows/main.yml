@@ -11,6 +11,9 @@ jobs:
     name: Windows
     steps:
       - uses: actions/checkout@v4
+      - name: Move source to the top level
+        shell: bash
+        run: cp -a gd-ai-bridge-colors/. .
       - name: Build the mod
         uses: geode-sdk/build-geode-mod@main
         with:
