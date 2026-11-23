@@ -32,4 +32,10 @@ matjson::Value apiInfo();
 ApiResult testStart(matjson::Value const& input);
 std::optional<ApiResult> testPoll(double timeoutSeconds);
 
+// Screenshot of what is on screen (Capture.cpp): start it, then poll until the picture has been taken.
+// Main thread only. screenshotPoll returns nothing while waiting; screenshotCancel puts the camera back.
+ApiResult screenshotStart(matjson::Value const& input);
+std::optional<ApiResult> screenshotPoll();
+void screenshotCancel();
+
 void startServer(int port);

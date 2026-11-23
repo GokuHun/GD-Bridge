@@ -95,6 +95,35 @@ void startServer(int port) {
         route(server, r.method, r.path, r.handler);
     }
 
+    // A screenshot needs a real frame to be drawn: start it, then wait until the picture has been taken.
+    server.Get("/screenshot", [](httplib::Request const& req, httplib::Response& res) {
+        if (!isTrustedRequest(req)) return send(res, ApiResult::error(403, "Forbidden"));
+        matjson::Value input = matjson::Value::object();
+        for (auto const& [key, value] : req.params) input[key] = value;
+
+        auto started = runOnMain([input] { return screenshotStart(input); });
+        if (started.status != 200) return send(res, started);
+
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+        while (true) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+            std::optional<ApiResult> done;
+            auto polled = runOnMain([&done] {
+                done = screenshotPoll();
+                return ApiResult::ok(nullptr);
+            });
+            if (polled.status != 200) return send(res, polled);
+            if (done) return send(res, *done);
+            if (std::chrono::steady_clock::now() > deadline) {
+                runOnMain([] {
+                    screenshotCancel();
+                    return ApiResult::ok(nullptr);
+                });
+                return send(res, ApiResult::error(504, "No frame was drawn, so there is nothing to capture. Is the game window minimized or hidden?"));
+            }
+        }
+    });
+
     // A test runs for many frames: start it, then check on it until it ends.
     server.Post("/test", [](httplib::Request const& req, httplib::Response& res) {
         if (!isTrustedRequest(req)) return send(res, ApiResult::error(403, "Forbidden"));

@@ -3,6 +3,7 @@
 
 #include <Geode/Geode.hpp>
 #include <Geode/utils/base64.hpp>
+#include "Capture.hpp"
 #include <algorithm>
 #include <cctype>
 #include <charconv>
@@ -586,50 +587,30 @@ namespace {
         return ApiResult::ok(cameraToJson(lel));
     }
 
-    // Renders what the editor shows right now (the running scene) into a PNG/JPG and returns it as base64.
-    ApiResult screenshot(matjson::Value const& input) {
+    // Screenshot of the screen as the player sees it. Starts the capture; the server polls screenshotPoll.
+    matjson::Value g_shotView;
+
+    ApiResult startScreenshot(matjson::Value const& input) {
         auto lel = editor();
         if (!lel) return notInEditor();
-        auto scene = CCDirector::get()->getRunningScene();
-        if (!scene) return ApiResult::error(500, "No scene to capture");
+        if (capture::busy()) return ApiResult::error(409, "A screenshot is already being taken");
 
-        // Optional x / y / zoom: look somewhere else, then put the user's view back (restore=false keeps it).
+        int width = 960;
+        std::string err;
+        if (input.contains("width") && !readInt(input, "width", 160, 4096, width, err)) return ApiResult::error(400, err);
+
+        // Optional x / y / zoom: look somewhere else, then put the user's view back (restore=0 keeps it).
         auto original = readCamera(lel);
-        bool restore = !input.contains("restore") || flag(input, "restore");
-        if (auto err = applyCameraInput(lel, input); !err.empty()) return ApiResult::error(400, err);
-        auto view = cameraToJson(lel);
+        bool moves = input.contains("x") || input.contains("y") || input.contains("zoom");
+        bool restore = moves && (!input.contains("restore") || flag(input, "restore"));
+        if (auto camErr = applyCameraInput(lel, input); !camErr.empty()) return ApiResult::error(400, camErr);
+        g_shotView = cameraToJson(lel);
 
-        // Capture the whole window at full size (a smaller texture only catches a corner of the scene).
-        // The adapter shrinks the picture afterwards.
-        auto size = CCDirector::get()->getWinSize();
-        auto rt = CCRenderTexture::create(static_cast<int>(size.width), static_cast<int>(size.height));
-        if (!rt) return ApiResult::error(500, "Could not create a render texture");
-        rt->begin();
-        scene->visit();
-        rt->end();
-        if (restore && (input.contains("x") || input.contains("y") || input.contains("zoom"))) {
-            moveCamera(lel, original.x, original.y, original.zoom);
-        }
-
-        auto img = rt->newCCImage(true);
-        if (!img) return ApiResult::error(500, "Could not read the rendered image");
-        int imgW = img->getWidth(), imgH = img->getHeight();
-        auto path = Mod::get()->getSaveDir() / "screenshot.png";
-        bool saved = img->saveToFile(path.string().c_str(), true);
-        img->release();
-        if (!saved) return ApiResult::error(500, "Could not save the screenshot");
-
-        auto bytes = file::readBinary(path);
-        if (!bytes || bytes.unwrap().empty()) return ApiResult::error(500, "The screenshot file is empty");
-        auto data = bytes.unwrap();
-        return ApiResult::ok(matjson::makeObject({
-            {"mime", "image/png"},
-            {"width", imgW},
-            {"height", imgH},
-            {"bytes", data.size()},
-            {"view", view},
-            {"image_base64", utils::base64::encode(data)},
-        }));
+        // Wait 2 frames so the new view has been drawn, then read the screen.
+        capture::request(width, 2, [lel, original, restore] {
+            if (restore && editor() == lel) moveCamera(lel, original.x, original.y, original.zoom);
+        });
+        return ApiResult::ok(nullptr);
     }
 
     // --- levels ---
@@ -1041,7 +1022,6 @@ std::vector<ApiRoute> const& apiRoutes() {
         {"GET", "/map", "ASCII map of an area, one char per block. Query: x_min, x_max, y_min, y_max", getMap},
         {"GET", "/selection", "Currently selected objects. Query: raw=1", getSelection},
         {"GET", "/level-string", "Full level string of the open level", getLevelString},
-        {"GET", "/screenshot", "Picture of the whole editor window at full size (PNG): {mime, width, height, view, image_base64}. Query: x, y, zoom (look there first; the view is put back unless restore=0)", screenshot},
         {"GET", "/levels", "Your local (created) levels: [{index, name, open_in_editor}]", listLevels},
         {"POST", "/levels/open", "Save the level in the editor, then open another local level: {\"name\": \"My Level\"} or {\"index\": 0}. The editor needs a moment to load: poll /status.", openLevel},
         {"POST", "/camera", "Move the editor view: {\"x\"?, \"y\"?, \"zoom\"? 0.1-4} - the level point at the screen center. Send {} to just read the current view. Returns the real view and the visible area.", camera},
@@ -1068,6 +1048,12 @@ matjson::Value apiInfo() {
             {"method", r.method}, {"path", r.path}, {"description", r.description},
         }));
     }
+    endpoints.push(matjson::makeObject({
+        {"method", "GET"},
+        {"path", "/screenshot"},
+        {"description", "Picture of the editor exactly as it is on screen (needs the game window visible): {width, height, view, rgb_base64}. "
+                        "Query: x, y, zoom (look there first; the view is put back unless restore=0), width (160-4096, default 960)."},
+    }));
     endpoints.push(matjson::makeObject({
         {"method", "POST"},
         {"path", "/test"},
@@ -1106,4 +1092,27 @@ matjson::Value apiInfo() {
         {"physics", physics},
         {"endpoints", endpoints},
     });
+}
+
+ApiResult screenshotStart(matjson::Value const& input) {
+    return startScreenshot(input);
+}
+
+std::optional<ApiResult> screenshotPoll() {
+    auto r = capture::take();
+    if (!r) return std::nullopt;
+    if (!r->ok) return ApiResult::error(500, r->error);
+    return ApiResult::ok(matjson::makeObject({
+        {"format", "rgb"},
+        {"width", r->width},
+        {"height", r->height},
+        {"source_width", r->sourceWidth},
+        {"source_height", r->sourceHeight},
+        {"view", g_shotView},
+        {"rgb_base64", utils::base64::encode(r->rgb)},
+    }));
+}
+
+void screenshotCancel() {
+    capture::cancel();
 }
